@@ -1,0 +1,197 @@
+name: Build Shifa Smart 4.8.9 Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shifa-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Extract, validate and build Shifa 4.8.9
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Important: use the uploaded current ZIP first. Never silently build an older
+      # extracted Android project left in the repository root.
+      - name: Select and extract current Shifa archive
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP_FILE="Shifa-Smart-4.8.9.zip"
+          PROJECT_DIR=""
+          if [[ -f "$ZIP_FILE" ]]; then
+            echo "Using current release archive: $ZIP_FILE"
+            rm -rf .shifa-release
+            mkdir -p .shifa-release
+            unzip -q "$ZIP_FILE" -d .shifa-release
+            while IFS= read -r settings_file; do
+              candidate="${settings_file%/settings.gradle}"
+              if [[ -f "$candidate/build.gradle" && -f "$candidate/app/build.gradle" && -f "$candidate/app/src/main/AndroidManifest.xml" && -f "$candidate/app/src/main/assets/index.html" ]]; then
+                PROJECT_DIR="$candidate"
+                break
+              fi
+            done < <(find .shifa-release -type f -name settings.gradle -print | sort)
+          else
+            echo "Current ZIP not found; checking for an extracted project."
+            while IFS= read -r settings_file; do
+              candidate="${settings_file%/settings.gradle}"
+              [[ -n "$candidate" ]] || candidate="."
+              if [[ -f "$candidate/build.gradle" && -f "$candidate/app/build.gradle" && -f "$candidate/app/src/main/AndroidManifest.xml" && -f "$candidate/app/src/main/assets/index.html" ]]; then
+                PROJECT_DIR="$candidate"
+                break
+              fi
+            done < <(find . -type f -name settings.gradle -not -path './.git/*' -not -path './.shifa-release/*' -print | sort)
+          fi
+          if [[ -z "$PROJECT_DIR" ]]; then
+            echo "ERROR: no valid Shifa 4.8.9 project was found. Upload Shifa-Smart-4.8.9.zip to repository root."
+            find . -maxdepth 5 -type f | sort | head -200
+            exit 1
+          fi
+          PROJECT_DIR="${PROJECT_DIR#./}"
+          [[ -n "$PROJECT_DIR" ]] || PROJECT_DIR="."
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Selected project root: $PROJECT_DIR"
+          grep -q "versionName '4.8.9'" "$PROJECT_DIR/app/build.gradle"
+          grep -q 'versionCode 41' "$PROJECT_DIR/app/build.gradle"
+          echo "Confirmed app version 4.8.9 (versionCode 41)."
+          test -f "$PROJECT_DIR/settings.gradle"
+          test -f "$PROJECT_DIR/app/src/main/assets/index.html"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Set up Android SDK packages
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install Android 36 SDK and build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDKMANAGER="$(command -v sdkmanager || true)"
+          if [[ -z "$SDKMANAGER" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME" -type f -name sdkmanager -print -quit)"
+          fi
+          if [[ -z "$SDKMANAGER" || ! -x "$SDKMANAGER" ]]; then
+            echo "ERROR: sdkmanager was not found under $ANDROID_HOME"
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          "$SDKMANAGER" --list_installed | grep -E 'platforms;android-36|build-tools;36.0.0'
+
+      - name: Install food database build dependency
+        run: python3 -m pip install --user openpyxl
+
+      - name: Generate offline food database
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          python3 tools/build_food_database.py
+          test -s app/src/main/assets/food-database.js
+          grep -q 'Total unique imported foods:' USDA-IMPORT-REPORT.txt
+
+      - name: Validate selected project and synchronized workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          bash scripts/validate.sh
+          test -s app/src/main/assets/food-database-cnf.js
+          grep -q "versionName '4.8.9'" app/build.gradle
+          grep -q 'versionCode 41' app/build.gradle
+          cmp -s main.yml .github/workflows/main.yml
+          echo "Project validation passed for Shifa 4.8.9."
+
+      - name: Build professional debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          echo "Java version:"
+          java -version
+          echo "Gradle version:"
+          gradle --version
+          echo "Android Gradle Plugin:"
+          grep -n "com.android.application" build.gradle
+          echo "Starting assembleDebug with full diagnostic output."
+          set +e
+          for attempt in 1 2 3; do
+            echo "Gradle build attempt ${attempt}/3 (max workers: 2)"
+            gradle --no-daemon --max-workers=2 --stacktrace --info --console=plain --warning-mode all assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build.log"
+            build_status=${PIPESTATUS[0]}
+            if [[ "$build_status" -eq 0 ]]; then
+              set -e
+              break
+            fi
+            if ! grep -Eqi 'HTTP.*429|status code 429|Too Many Requests' "$GITHUB_WORKSPACE/gradle-build.log"; then
+              set -e
+              echo "Gradle failed for a reason other than Maven HTTP 429; stopping retries."
+              exit "$build_status"
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              set -e
+              echo "Maven repository continued returning HTTP 429 after three attempts."
+              exit "$build_status"
+            fi
+            wait_seconds=$((attempt * 30))
+            echo "Maven HTTP 429 detected. Waiting ${wait_seconds}s before retry."
+            sleep "$wait_seconds"
+          done
+          set -e
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
+          test -s "$APK"
+          file "$APK"
+          ls -lh "$APK"
+
+      - name: Upload Shifa APK and diagnostic log
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shifa-Smart-4.8.9-debug-apk
+          path: |
+            ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+            ${{ env.PROJECT_DIR }}/USDA-IMPORT-REPORT.txt
+            ${{ env.PROJECT_DIR }}/MULTISOURCE-IMPORT-REPORT.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Gradle diagnostic log on failure
+        if: failure() && hashFiles('gradle-build.log') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: Shifa-Smart-4.8.9-gradle-diagnostics
+          path: gradle-build.log
+          if-no-files-found: warn
+          retention-days: 7
